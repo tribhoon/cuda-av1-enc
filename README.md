@@ -43,6 +43,7 @@ GTX 1650 laptop GPU at stock clocks, Core i7-10870H, SVT-AV1 4.3.0. Bitrate need
 - 8 and 10-bit 4:2:0 only. Output is IVF; FFmpeg puts it into MKV or MP4.
 - The peak limit looks at sizes already coded and keeps a reserve. It held in all tests at moderate limits, but at a very low limit with hard cuts every second (2000 kbit/s, 1080p) 12 of 200 frames would have arrived late.
 - No low-delay mode for live streaming.
+- The encoder works at a constant frame rate. `ffcuav1.cmd` evens out phone, screen and browser recordings by repeating or dropping frames, so picture and sound stay together (within 27 ms in six generated test clips). Recordings that claim an implausible rate, such as 1000 fps, are encoded at 60 fps or more.
 - Files can differ between cards: `best` uses the video chip for part of its noise filter.
 - Use stock clocks. With overclocked video memory that was stable in games, about 1 in 20 long runs wrote a slightly different file.
 
