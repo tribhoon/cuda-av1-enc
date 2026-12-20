@@ -22,7 +22,7 @@ The graphics card does the motion search, block decisions, transforms, reconstru
 | `--keyint N` | most frames between key frames, default about 10 s |
 | `--mastering`, `--cll`, `--color` | HDR10 data and colour tags |
 
-`cuav1enc --help` lists the rest. The first run compiles the kernels for your card, which takes about a minute per bit depth. The result is stored in `src`.
+`cuav1enc --help` lists the rest. The first run compiles the kernels for your card, which takes about a minute per bit depth. The result is stored in `src`, or in `%LOCALAPPDATA%\cuav1enc` when that folder cannot be written to.
 
 ## How it compares
 
