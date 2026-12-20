@@ -1,0 +1,9 @@
+obj/
+*.exe
+*.dll
+*.cubin
+*.y4m
+*.ivf
+*.mkv
+*.mp4
+__pycache__/
