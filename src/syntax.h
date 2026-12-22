@@ -46,7 +46,7 @@ struct RangeEnc {
 
 static const Cdf default_wiener_cdf[1][CDF_SIZE(2)]={{AOM_CDF2(11570)}};
 static const Cdf default_skip_mode_cdfs[3][CDF_SIZE(2)]={{AOM_CDF2(32621)},{AOM_CDF2(20708)},{AOM_CDF2(8127)}};
-struct Ctx {
+struct Ctx { int gm[2][6]={{0,0,65536,0,0,65536},{0,0,65536,0,0,65536}}; /* global motion of the frame this belongs to */
 #define F(n,src) std::remove_const_t<decltype(src)> n
     F(kf_y,svt_aom_default_kf_y_mode_cdf); F(y_mode,default_if_y_mode_cdf); F(uv_mode,default_uv_mode_cdf); F(part,default_partition_cdf);
     F(intra_tx,default_intra_ext_tx_cdf); F(inter_tx,default_inter_ext_tx_cdf); F(cfl_sign,default_cfl_sign_cdf); F(cfl_alpha,default_cfl_alpha_cdf);
@@ -89,7 +89,7 @@ struct BitW { std::vector<uint8_t> b; int n=0; void bit(int v){ if(!(n&7)) b.pus
 static void leb(std::vector<uint8_t>&o,size_t v){ do{ uint8_t x=v&127; v>>=7; if(v) x|=128; o.push_back(x);}while(v); }
 static void obu(std::vector<uint8_t>&o,int type,const std::vector<uint8_t>&p){ o.push_back((uint8_t)(type<<3|2)); leb(o,p.size()); o.insert(o.end(),p.begin(),p.end()); }
 
-struct FrameHdr {
+struct FrameHdr { Gm gm[2]={}; int pgm[2][6]; /* global motion: this frame's, the primary reference's */
     int W,H, key, show, showable, qidx, refresh, ref[7], primary; // primary: 0..6, 7=none
     int lf[4]; int cdefDamp, cdefBits, cdefY[8], cdefUV[8]; int compound; int interp; int dq,skm; int grain,fullRange; /* film grain strength, 0 = none */ int lrOn,lr[3]; /* loop restoration: allowed, used per plane */ int poc,refPoc[7]; /* display order, relative to the key frame */
     bool future(int i)const{ return refPoc[i]>poc; }
@@ -133,7 +133,7 @@ static void frameHdr(BitW&w,const FrameHdr&h){
         w.bit(0); // motion mode switchable
     }
     w.bit(0); // disable_frame_end_update_cdf = 0
-    w.bit(1); w.bit(0); w.bit(0); // uniform tiles, 1x1
+    w.bit(1); if(h.W>64) w.bit(0); if(h.H>64) w.bit(0); // uniform tiles, 1x1; the bits only exist where there is more than one superblock
     w.lit(h.qidx,8); w.bit(0); w.bit(0); w.bit(0); w.bit(0); // deltas, qm
     w.bit(0); // segmentation
     w.bit(h.dq); if(h.dq){ w.lit(2,2); w.bit(0); } // delta_q_present, res=4 index steps, no delta_lf
@@ -144,7 +144,9 @@ static void frameHdr(BitW&w,const FrameHdr&h){
     if(!h.key) w.bit(h.compound); // reference_select
     { int n=0,f=-1,b2=-1,f3=-1; if(!h.key&&h.compound){ for(int i=0;i<7;i++){ int d=h.refPoc[i]; if(d<h.poc){ if(f<0||d>h.refPoc[f]) f=i; } else if(d>h.poc) b2=i; } if(f>=0&&b2<0) for(int i=0;i<7;i++) if(h.refPoc[i]<h.refPoc[f]) f3=i; n=f>=0&&(b2>=0||f3>=0); } if(n) w.bit(h.skm&&h.skipMode()); } // skip_mode_present, only coded when a pair exists
     w.bit(0); // reduced_tx_set
-    if(!h.key) for(int i=0;i<7;i++) w.bit(0); // global motion
+    if(!h.key) for(int i=0;i<7;i++){ const int k=i==0?0:i==4?1:-1; if(k<0||!h.gm[k].on){ w.bit(0); continue; } w.bit(1); w.bit(1); // global motion: zoom and rotation, each value relative to the primary reference
+        auto put=[&](int n,int ref,int v){ ref+=n-1; v+=n-1; n=2*n-1; auto rc=[](int r,int v){ return v>2*r?v:v>=r?(v-r)*2:(r-v)*2-1; }; v=2*ref<=n?rc(ref,v):rc(n-1-ref,n-1-v); for(int i=0,mk=0;;){ const int b=i?3+i-1:3,a=1<<b; if(n<=mk+3*a){ const int N=n-mk,x=v-mk,l=msb(N-1)+1,m=(1<<l)-N; if(x<m) w.lit(x,l-1); else { w.lit(m+((x-m)>>1),l-1); w.bit((x-m)&1); } break; } const int t=v>=mk+a; w.bit(t); if(!t){ w.lit(v-mk,b); break; } i++; mk+=a; } };
+        const int*m=h.gm[k].m,*q=h.pgm[k]; put(4097,(q[2]>>1)-32768,(m[2]>>1)-32768); put(4097,q[3]>>1,m[3]>>1); put(4097,q[0]>>10,m[0]>>10); put(4097,q[1]>>10,m[1]>>10); }
     if(h.grain&&(h.show||h.showable)) grainHdr(w,h);
 }
 
@@ -155,7 +157,8 @@ static const Scan g_scan;
 struct NzOff { int8_t o[4][4][3][1024]; NzOff(){ for(int a=0;a<4;a++)for(int b=0;b<4;b++)for(int k=0;k<3;k++){ int W=4<<a,H=4<<b; for(int r=0;r<H;r++)for(int c=0;c<W;c++) o[a][b][k][r*W+c]=(int8_t)(k==1&&r<2?11:k==2&&c<2?16:r+c<2?1:r+c<4?6:21); o[a][b][k][0]=0; } } }; // third index: 0 square, 1 tall, 2 wide transform
 static const NzOff g_nz;
 
-struct Mi { Blk b; int16_t pmode; int8_t rf[2]; uint8_t newmv,skm; }; // one per 8x8
+struct Mi { Blk b; int16_t pmode; int8_t rf[2]; uint8_t newmv,skm,glob; }; // one per 8x8
+static MV gmvAt(const Gm&g,int x,int y,int w,int h){ if(!g.on) return MV{0,0}; x+=w/2-1; y+=h/2-1; const int a=(g.m[2]-65536)*x+g.m[3]*y+g.m[0],b=g.m[4]*x+(g.m[5]-65536)*y+g.m[1]; auto r=[](int v){ return (int16_t)((v<0?-((-v+8192)>>14):(v+8192)>>14)*2); }; return MV{r(a),r(b)}; }
 struct Cand { MV a,b; int w; };
 
 struct TileEnc {
@@ -204,14 +207,15 @@ struct TileEnc {
     }
 
     // ---- motion vector prediction ----
+    Gm gm[2]={}; MV gz[2]; bool gOn(int rf)const{ return gm[rf>=5].on!=0; }
     Cand st[10]; int nst; int modeCtx;
     const Mi& at(int r,int col)const{ return mi[(r>>1)*W8+(col>>1)]; }
     void addCand(const Mi&m,const int8_t rf[2],int weight,int&match,int&newc){
         if(m.rf[0]<=0) return;
         auto put=[&](MV a,MV b){ int i=0; for(;i<nst;i++) if(st[i].a==a&&st[i].b==b){ st[i].w+=weight; break; } if(i==nst&&nst<8){ st[i]={a,b,weight}; nst++; } if(m.newmv) newc++; match++; };
         MV z{0,0};
-        if(rf[1]<=0){ for(int k=0;k<2;k++) if(m.rf[k]==rf[0]) put(k?m.b.mv1:m.b.mv0,z); }
-        else if(m.rf[0]==rf[0]&&m.rf[1]==rf[1]) put(m.b.mv0,m.b.mv1);
+        if(rf[1]<=0){ for(int k=0;k<2;k++) if(m.rf[k]==rf[0]) put(m.glob&&gOn(rf[0])?gz[0]:k?m.b.mv1:m.b.mv0,z); }
+        else if(m.rf[0]==rf[0]&&m.rf[1]==rf[1]) put(m.glob&&gOn(rf[0])?gz[0]:m.b.mv0,m.glob&&gOn(rf[1])?gz[1]:m.b.mv1);
     }
     void scanRow(int r,int col,int bw,const int8_t*rf,int ro,int maxRo,int&match,int&newc,int&proc){
         int end=min(min(bw,miC-col),16),co=abs(ro)>1?1:0;
@@ -225,7 +229,7 @@ struct TileEnc {
     }
     static bool hasTR(int r,int col,int bw,int bh){ if(bw>bh&&(r&bh)) return false; if(bw<bh&&!(col&bw)) return true; int bs=max(bw,bh); int mr=r&15,mc=col&15; bool h=!((mr&bs)&&(mc&bs)); while(bs<16){ if(mc&bs){ if((mc&(2*bs))&&(mr&(2*bs))){ h=false; break; } } else break; bs<<=1; } return h; }
     void mvStack(int r,int col,int bw4,int bh4,const int8_t rf[2]){
-        nst=0; modeCtx=0; int mr=0,mc=0; if(r>0) mr=max(-6,-r); if(col>0) mc=max(-6,-col);
+        nst=0; modeCtx=0; for(int k=0;k<2;k++) gz[k]=rf[k]>0?gmvAt(gm[rf[k]>=5],col*4,r*4,bw4*4,bh4*4):MV{0,0}; int mr=0,mc=0; if(r>0) mr=max(-6,-r); if(col>0) mc=max(-6,-col);
         int rowM=0,colM=0,newc=0,dum=0,pr=0,pc=0;
         if(mr) scanRow(r,col,bw4,rf,-1,mr,rowM,newc,pr);
         if(mc) scanCol(r,col,bh4,rf,-1,mc,colM,newc,pc);
@@ -246,7 +250,7 @@ struct TileEnc {
                 auto go=[&](const Mi&m){ for(int k=0;k<2;k++){ int cr=m.rf[k]; MV v=k?m.b.mv1:m.b.mv0; for(int q=0;q<2;q++){ if(cr==rf[q]&&ni[q]<2) id[q][ni[q]++]=v; else if(cr>0&&nd[q]<2) df[q][nd[q]++]=bias[cr]!=bias[rf[q]]?MV{(int16_t)-v.x,(int16_t)-v.y}:v; } } };
                 if(mr) for(int i=0;i<ms;){ const Mi&m=at(r-1,col+i); go(m); i+=2<<m.b.sw; }
                 if(mc) for(int i=0;i<ms;){ const Mi&m=at(r+i,col-1); go(m); i+=2<<m.b.sh; }
-                MV cl[2][2]; for(int q=0;q<2;q++){ int k=0; for(int i=0;i<ni[q]&&k<2;i++) cl[k++][q]=id[q][i]; for(int i=0;i<nd[q]&&k<2;i++) cl[k++][q]=df[q][i]; for(;k<2;) cl[k++][q]=z; }
+                MV cl[2][2]; for(int q=0;q<2;q++){ int k=0; for(int i=0;i<ni[q]&&k<2;i++) cl[k++][q]=id[q][i]; for(int i=0;i<nd[q]&&k<2;i++) cl[k++][q]=df[q][i]; for(;k<2;) cl[k++][q]=gz[q]; }
                 if(nst){ if(cl[0][0]==st[0].a&&cl[0][1]==st[0].b) st[1]={cl[1][0],cl[1][1],2}; else st[1]={cl[0][0],cl[0][1],2}; nst=2; }
                 else { st[0]={cl[0][0],cl[0][1],2}; st[1]={cl[1][0],cl[1][1],2}; nst=2; }
             } else {
@@ -255,7 +259,7 @@ struct TileEnc {
                 if(mc) for(int i=0;i<ms&&nst<2;){ const Mi&m=at(r+i,col-1); go(m); i+=2<<m.b.sh; }
             }
         }
-        for(int i=nst;i<4;i++) st[i]={z,z,0};
+        for(int i=nst;i<4;i++) st[i]={gz[0],gz[1],0};
         int bw=bw4*4,bh=bh4*4, l=-(col*4)*8-bw*8-128, R=(miC-bw4-col)*32+bw*8+128, t=-(r*4)*8-bh*8-128, B=(miR-bh4-r)*32+bh*8+128;
         auto cl=[&](MV&v){ v.x=(int16_t)min(max((int)v.x,l),R); v.y=(int16_t)min(max((int)v.y,t),B); };
         for(int i=0;i<nst;i++){ cl(st[i].a); if(rf[1]>0) cl(st[i].b); }
@@ -294,22 +298,23 @@ struct TileEnc {
         if(m.rf[1]<=0){
             MV v=b.ref==REF_L1?b.mv1:b.mv0; int nw=modeCtx&7,zc=0,rx=modeCtx>>4&15; m.b.mv0=v; m.b.mv1=MV{0,0};
             int mode=-1,idx=0; // 0 nearest,1 near,2 global,3 new
-            if(v==st[0].a) mode=0; else { for(int i=1;i<max(2,min(nst,4));i++) if(v==st[i].a){ mode=1; idx=i; break; } if(mode<0&&v==MV{0,0}) mode=2; }
+            const bool gl=b.ymode==1; if(gl) mode=2; else if(v==st[0].a) mode=0; else { for(int i=1;i<max(2,min(nst,4));i++) if(v==st[i].a){ mode=1; idx=i; break; } if(mode<0&&v==MV{0,0}&&!gOn(m.rf[0])) mode=2; }
             if(mode<0){ mode=3; int best=1<<30; for(int i=0;i<max(1,min(nst,3));i++){ int k=mvBits(v,st[i].a)+i; if(k<best){ best=k; idx=i; } } }
             sym(mode!=3,c.newmv[nw],2);
             if(mode!=3){ sym(mode!=2,c.zeromv[zc],2); if(mode!=2) sym(mode!=0,c.refmv[rx],2); }
             if(mode==3){ for(int i=0;i<2;i++) if(nst>i+1){ sym(idx!=i,c.drl[drlCtx(i)],2); if(idx==i) break; } writeMv(v,st[idx].a); }
             if(mode==1){ for(int i=1;i<3;i++) if(nst>i+1){ sym(idx!=i,c.drl[drlCtx(i)],2); if(idx==i) break; } }
-            m.newmv=mode==3;
+            m.newmv=mode==3; m.glob=mode==2;
         } else {
             static const uint8_t mp[3][5]={{0,1,1,1,1},{1,2,3,4,4},{4,4,5,6,7}}; int cx=mp[(modeCtx>>4&15)>>1][min(modeCtx&7,4)]; MV a=b.mv0,d=b.mv1;
             // compound modes: 0 NEAREST_NEAREST 1 NEAR_NEAR 2 NEAREST_NEW 3 NEW_NEAREST 4 NEAR_NEW 5 NEW_NEAR 6 GLOBAL 7 NEW_NEW
             int mode=-1,idx=0,best=1<<30; auto tryM=[&](int md,int i,int bits){ if(bits<best){ best=bits; mode=md; idx=i; } };
-            bool z=a==MV{0,0}&&d==MV{0,0};
+            const bool gl=b.ymode==1; bool z=a==MV{0,0}&&d==MV{0,0}&&!gm[0].on&&!gm[1].on;
             if(a==st[0].a&&d==st[0].b) tryM(0,0,1);
             for(int i=1;i<max(2,min(nst,4));i++){ bool x=a==st[i].a,y=d==st[i].b; if(x&&y) tryM(1,i,2+i); if(x) tryM(4,i,4+i+mvBits(d,st[i].b)); if(y) tryM(5,i,4+i+mvBits(a,st[i].a)); }
             if(z) tryM(6,0,5); if(a==st[0].a) tryM(2,0,3+mvBits(d,st[0].b)); if(d==st[0].b) tryM(3,0,3+mvBits(a,st[0].a));
             for(int i=0;i<max(1,min(nst,3));i++) tryM(7,i,2+i+mvBits(a,st[i].a)+mvBits(d,st[i].b));
+            if(gl){ mode=6; idx=0; } m.glob=mode==6;
             sym(mode,c.cmode[cx],8);
             if(mode==7) for(int i=0;i<2;i++) if(nst>i+1){ sym(idx!=i,c.drl[drlCtx(i)],2); if(idx==i) break; }
             if(mode==1||mode==4||mode==5) for(int i=1;i<3;i++) if(nst>i+1){ sym(idx!=i,c.drl[drlCtx(i)],2); if(idx==i) break; }
@@ -320,10 +325,10 @@ struct TileEnc {
     double tot(){ double t=0; if(bl) for(double x:bl->bits) t+=x; return t; }
     void block(int r,int col,int sw,int sh){ // r,col in mi units; sw,sh: log2 size in 8-pixel units
         double b0=tot(); cat=C_SKIP;
-        const int s=sw,bw4=2<<sw,bh4=2<<sh,nw8=1<<sw,nh8=1<<sh,si=sw==sh?sw:4+2*(max(sw,sh)-1)+(sw<sh); int y8=r>>1,x8=col>>1; const Blk&b=blk[y8*W8+x8]; Mi m; m.b=b; m.newmv=0; m.pmode=b.ref==REF_INTRA?b.ymode:0;
+        const int s=sw,bw4=2<<sw,bh4=2<<sh,nw8=1<<sw,nh8=1<<sh,si=sw==sh?sw:4+2*(max(sw,sh)-1)+(sw<sh); int y8=r>>1,x8=col>>1; const Blk&b=blk[y8*W8+x8]; Mi m; m.b=b; m.newmv=0; m.glob=0; m.pmode=b.ref==REF_INTRA?b.ymode:0;
         m.rf[0]=b.ref==REF_INTRA?0:b.ref==REF_L1?5:1; m.rf[1]=b.ref==REF_BI?5:-1;
         const Mi*A=r?&at(r-1,col):0,*L=col?&at(r,col-1):0; int skip=!(b.eob[0]|b.eob[1]|b.eob[2]); m.b.skip=(uint8_t)skip;
-        m.skm=0; if(skipMode){ if(skip&&b.ref==REF_BI){ mvStack(r,col,bw4,bh4,m.rf); m.skm=b.mv0==st[0].a&&b.mv1==st[0].b; nSkm+=m.skm; } sym(m.skm,c.skm[(A?A->skm:0)+(L?L->skm:0)],2); }
+        m.skm=0; if(skipMode){ if(skip&&b.ref==REF_BI&&b.ymode!=1){ mvStack(r,col,bw4,bh4,m.rf); m.skm=b.mv0==st[0].a&&b.mv1==st[0].b; nSkm+=m.skm; } sym(m.skm,c.skm[(A?A->skm:0)+(L?L->skm:0)],2); }
         if(!m.skm) sym(skip,c.skip[(A?A->b.skip:0)+(L?L->b.skip:0)],2);
         // cdef: one strength set, zero literal bits
         if(needDq){ needDq=false; if(!(sw==3&&sh==3&&skip)){ cat=C_HDR; int d=((int)sbQ[(r>>4)*sbW+(col>>4)]-curQ)/4,a=abs(d); sym(min(a,3),c.dq,4); if(a>2){ int v=a-1,n=msb(v); lit(n-1,3); lit(v-(1<<n),n); } if(a) lit(d<0,1); curQ+=d*4; } }

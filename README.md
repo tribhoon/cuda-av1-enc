@@ -24,23 +24,43 @@ The graphics card does the motion search, block decisions, transforms, reconstru
 
 `cuav1enc --help` lists the rest. The first run compiles the kernels for your card, which takes about a minute per bit depth. The result is stored in `src`, or in `%LOCALAPPDATA%\cuav1enc` when that folder cannot be written to.
 
+## What the presets do differently
+
+All three search motion with two reference frames in groups of 16 frames, use blocks from 8x8 to 64x64, filter noise out of the frames that others build on, and apply deblocking and CDEF. They differ in how much they try. In a group of 16, 8 frames are never used as a reference; mistakes there cost least, so most savings are made there.
+
+| | fast | medium | best |
+|---|---|---|---|
+| Precision for 8-bit video | 8 bits | 8 bits | 10 bits |
+| Noise filter: neighbour frames used | 3 on each side | 5 on each side | 7 on each side, and 1 for the middle frame of a group |
+| Motion search of the noise filter | CUDA | CUDA | the card's video chip, or CUDA if it has none |
+| Second motion refinement pass | in 4 of 16 frames | in 4 of 16 frames | in 8 of 16 frames |
+| Joint search in both references | 1 pass | 2 passes | 2 passes |
+| Block choice in unreferenced frames | quick estimate, no 8x8 blocks | full | full |
+| Rectangular blocks | no | no | key frames and the 2 most important frames of a group |
+| Predicting blocks from their own frame, outside key frames | in 2 of 16 frames | in 4 of 16 frames | in 8 of 16 frames |
+| Coding variants priced exactly, per block | 1 or 2, key frames 3 | 1 or 2, key frames 3 | 4 in key frames and the 4 most important of a group, 2 or 1 in the others, after ranking by estimated cost |
+| Global motion (camera pans and zooms) | no | no | from about 720p up |
+| Loop restoration filter | no | no | in the 4 most important frames of a group, and key frames |
+
+`cuav1enc` uses `best` unless told otherwise.
+
 ## How it compares
 
 GTX 1650 laptop GPU at stock clocks, Core i7-10870H, SVT-AV1 4.3.0. Bitrate needed for equal quality, luma PSNR / SSIM; negative means smaller files than SVT-AV1. Average of three 1080p clips, which were also used for tuning, so expect somewhat less on other video.
 
 | Preset | 1080p speed, two clips | against SVT preset 8 | against SVT preset 6 |
 |---|---|---|---|
-| fast | 114 / 135 fps | -1.3 / +1.4 % | +21.1 / +26.3 % |
-| medium | 87 / 111 fps | -6.2 / -2.1 % | +15.0 / +21.7 % |
-| best | 40 / 50 fps | -17.6 / -15.5 % | -0.7 / +2.9 % |
+| fast | 133 / 165 fps | -3.6 / -1.2 % | +18.7 / +23.4 % |
+| medium | 112 / 139 fps | -7.8 / -4.2 % | +13.5 / +19.7 % |
+| best | 75 / 95 fps | -20.3 / -18.4 % | -4.0 / -0.4 % |
 
 `best` codes 8-bit video with 10 bits. The SVT-AV1 runs were 8-bit and would gain from 10 bits too, so that row flatters this encoder.
 
-4096x2160, 8-bit: fast 36-40, medium 30-34, best 13-15 fps. Video memory: 0.5-0.75 GB at 1080p, 1.9 GB (`best` 2.8 GB) in 4K.
+4096x2160, 8-bit, one clip: fast 40, medium 37, best 24 fps. That is about the 1080p speed per pixel; the graphics card is busy all the time. Video memory: 0.6 GB at 1080p (`best` 0.9 GB); about 2 GB in 4K, `best` 3.3 GB. A 2 GB card is too small for 4K.
 
 ## Limits
 
-- 8 and 10-bit 4:2:0 only. Output is IVF; FFmpeg puts it into MKV or MP4.
+- 8 and 10-bit 4:2:0 only, up to 4096 pixels wide and about 9.4 million pixels in all. Output is IVF; FFmpeg puts it into MKV or MP4.
 - The peak limit looks at sizes already coded and keeps a reserve. It held in all tests at moderate limits, but at a very low limit with hard cuts every second (2000 kbit/s, 1080p) 12 of 200 frames would have arrived late.
 - No low-delay mode for live streaming.
 - The encoder works at a constant frame rate. `ffcuav1.cmd` evens out phone, screen and browser recordings by repeating or dropping frames, so picture and sound stay together (within 27 ms in six generated test clips). Recordings that claim an implausible rate, such as 1000 fps, are encoded at 60 fps or more.
