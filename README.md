@@ -36,13 +36,16 @@ All four search motion with two reference frames in groups of 16 frames, use blo
 | Motion search of the noise filter | CUDA | CUDA | the card's video chip, or CUDA if it has none | as best |
 | Second motion refinement pass | in 4 of 16 frames | in 4 of 16 frames | in 4 of 16 frames | in 4 of 16 frames |
 | Refining both motion vectors of a block together | 1 pass | 1 pass | 1 pass | 2 passes |
-| Joining neighbouring blocks: passes over all blocks at once, before a last one in order | 2 | 2 | 2 | 3 |
+| Joining neighbouring blocks: passes over all blocks at once, before a last one in order | 2 | 2 | 2 | 2 |
+| Second look: block sizes chosen again once the motion is settled | no | no | no | in the 8 of 16 frames others refer to |
 | Block choice in unreferenced frames | quick estimate, no 8x8 blocks | full | full | full |
-| Rectangular blocks | no | no | all frames | all frames |
-| Predicting blocks from their own frame, outside key frames | in 2 of 16 frames | in 4 of 16 frames | in 8 of 16 frames | in 8 of 16 frames, also 64x64 blocks |
+| Rectangular blocks | no | no | all frames; not in unreferenced ones if the video hardly uses them | as best |
+| Predicting blocks from their own frame, outside key frames | in 2 of 16 frames | in 4 of 16 frames, or 1 | in 8 of 16 frames, or 1; also 64x64 blocks where the video uses many large ones | as best, always with 64x64 blocks; where the video uses many large ones, in all frames and also with 64x32 blocks |
 | Coding variants priced exactly, per block | 1 or 2, key frames 3 | 1 or 2, key frames 3 | 4 in key frames and the 4 most important of a group, 1 in the others, after ranking by estimated cost | as best, with more transform types |
 | CDEF strength | one per frame | one per frame | one per 64x64 block in key frames and the most important frame of a group | as best |
 | Loop restoration filter | no | no | in the 4 most important frames of a group, and key frames | as best |
+
+"Or 1" means: if the video hardly uses such blocks, they are tried only in the most important frame of a group. The encoder looks at earlier frames to decide that.
 
 `cuav1enc` uses `best` unless told otherwise.
 
@@ -50,20 +53,20 @@ All four search motion with two reference frames in groups of 16 frames, use blo
 
 ## How it compares
 
-GTX 1650 laptop GPU at stock clocks, Core i7-10870H, SVT-AV1 4.3.0. Bitrate needed for equal quality, luma PSNR / SSIM; negative means smaller files than SVT-AV1. Average of three 1080p clips, which were also used for tuning, so expect somewhat less on other video.
+GTX 1650 laptop GPU, overclocked by about 5 % (memory 8 %), Core i7-10870H, SVT-AV1 4.3.0. Bitrate needed for equal quality, luma PSNR / SSIM; negative means smaller files than SVT-AV1. Average of three 1080p clips, which were also used for tuning, so expect somewhat less on other video.
 
 | Preset | 1080p speed, two clips | against SVT preset 8 | against SVT preset 6 |
 |---|---|---|---|
-| fast | 121 / 133 fps | -12.2 / -11.6 % | +7.5 / +9.5 % |
-| medium | 99 / 121 fps | -17.0 / -15.6 % | +1.5 / +4.4 % |
-| best | 72 / 93 fps | -28.7 / -29.9 % | -15.2 / -15.7 % |
-| slow | 64 / 79 fps | -29.5 / -30.5 % | -16.1 / -16.4 % |
+| fast | 133 / 160 fps | -12.6 / -12.3 % | +6.9 / +8.5 % |
+| medium | 112 / 134 fps | -17.2 / -16.3 % | +1.0 / +3.4 % |
+| best | 83 / 93 fps | -29.3 / -30.6 % | -15.8 / -16.5 % |
+| slow | 63 / 64 fps | -30.7 / -32.1 % | -17.6 / -18.3 % |
 
 `best` and `slow` code 8-bit video with 10 bits. The SVT-AV1 runs were 8-bit and would gain from 10 bits too, so those rows flatter this encoder. 
 
-SVT-AV1's slower presets still do better. With 10 bits on both sides, five 1080p clips, luma PSNR / SSIM / VMAF: `slow` files are 0.9 / 9.7 / 0 % larger than those of preset 4 and 19 / 17 / 13 % larger than those of preset 2. For `best` it is 1.8 / 10.9 / 0.8 % and 20 / 19 / 15 %. VMAF rewards the sharp prediction filter, so its figures flatter this encoder. On this processor, preset 4 runs at about 11 to 17 fps and preset 2 at about 3 to 4.
+SVT-AV1's slowest presets still do better. With 10 bits on both sides, five 1080p clips, luma PSNR / SSIM / VMAF: `slow` files are 0.7 % smaller / 7.7 % larger / 0.8 % smaller than those of preset 4 and 17 / 15 / 13 % larger than those of preset 2. `best` files are 1.0 / 9.8 / 0.5 % and 19 / 17 / 14 % larger. VMAF rewards the sharp prediction filter, so its figures flatter this encoder. On this processor, preset 4 runs at about 11 to 17 fps and preset 2 at about 3 to 4.
 
-4096x2160, 8-bit, one clip: fast 33, medium 29, best 21, slow 19 fps. That is about the 1080p speed per pixel; the graphics card is busy all the time. Video memory: 0.6 GB at 1080p (`best` and `slow` 0.9 GB); about 2 GB in 4K, `best` and `slow` 3.4 GB. A 2 GB card is too small for 4K.
+4096x2160, 8-bit, one clip: fast 33, medium 31, best 23, slow 19 fps. That is about the 1080p speed per pixel; the graphics card is busy all the time. Video memory: 0.6 GB at 1080p (`best` and `slow` 0.9 GB); about 2 GB in 4K, `best` and `slow` 3.1 GB. A 2 GB card is too small for 4K.
 
 ## Limits
 

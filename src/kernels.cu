@@ -569,13 +569,29 @@ template<class FA,class FL> DI int dirPred(int ang,int N,int x,int y,FA A,FL L){
     i=(y<<6)-(x+1)*drv(ang-90); b=i>>6; s=(i>>1)&31; return (L(b)*(32-s)+L(b+1)*s+16)>>5; }
 
 DI void sbq(FP&P,int sb){ const SQ z=P.sq[sb]; P.qdc=z.qdc; P.qac=z.qac; P.lam=z.lam; P.lamSad=z.lamSad; P.idc=z.idc; P.iac=z.iac; }
+// 64x64 blocks keep only the 32x32 lowest coefficients. Those are, but for a small term, the 32x32 transform of the residual added up 2x2, times a cosine for each direction: a quarter of the work.
+// Four such maps lie side by side in the 64x64 buffer, one for each candidate.
+__constant__ float HC[32]={1.00000000f,0.99969882f,0.99879546f,0.99729046f,0.99518473f,0.99247953f,0.98917651f,0.98527764f,0.98078528f,0.97570213f,0.97003125f,0.96377607f,0.95694034f,0.94952818f,0.94154407f,0.93299280f,0.92387953f,0.91420976f,0.90398929f,0.89322430f,0.88192126f,0.87008699f,0.85772861f,0.84485357f,0.83146961f,0.81758481f,0.80320753f,0.78834643f,0.77301045f,0.75720885f,0.74095113f,0.72424708f};
+DI void halfDct(short*,int,int){} DI void halfDct(float*buf,int t,int T){ const int BP=CT<64>::BP; float v[32];
+    for(int l=t;l<128;l+=T){ float*p=buf+(l>>1)*BP+(l&1)*32;
+        #pragma unroll
+        for(int i=0;i<32;i++) v[i]=p[i]; fdct<32>(v);
+        #pragma unroll
+        for(int i=0;i<32;i++) p[i]=v[i]*(HC[i]*.5f); }
+    SYNC;
+    for(int l=t;l<128;l+=T){ float*p=buf+(l>>6)*32*BP+(l&63);
+        #pragma unroll
+        for(int i=0;i<32;i++) v[i]=p[i*BP]; fdct<32>(v);
+        #pragma unroll
+        for(int i=0;i<32;i++) p[i*BP]=v[i]*HC[i]; }
+    SYNC; }
 // ---------- per-size RD decision: group = SB, all blocks of size N in it ----------
 #define GS 4.f
 template<int NB,int NK> struct RdMem { int acE[NB],gB[NB*NK]; float acZ[NB],acJ[NB],Jr[NB]; union{ u8 lv[4096]; float part[2][256]; }; u8 zr[NB]; }; // zr: all-zero residual was best
-template<int W,int H,class RM_,class BT> DI void rdSB(const FP&P,BT*buf,RM_&M){ const int BP=CT<(W>H?W:H)>::BP; const float IS=1.f/Fxs<(W>H?W:H)>::v; const int NK=sizeof(M.gB)/sizeof(M.acE); // in: residual in buf; out: M.Jr = distortion + lambda*(coefficient bits), best of coded and all-zero
-    typedef TX<W,H> X; const int KW=X::KW,KH=X::KH,nbx=64/W,nb=nbx*(64/H),TT=X::T; int t=threadIdx.x,T=blockDim.x; const Rates*R=P.rates; float q1=P.qac,iq1=1/q1,iq0=1/P.qdc;
+template<int W,int H,int HALF=0,class RM_,class BT> DI void rdSB(const FP&P,BT*buf,RM_&M,const int*ss=0){ const int BP=HALF?CT<64>::BP:CT<(W>H?W:H)>::BP; const float IS=HALF?1.f:1.f/Fxs<(W>H?W:H)>::v; const int NK=sizeof(M.gB)/sizeof(M.acE); // in: residual in buf; out: M.Jr = distortion + lambda*(coefficient bits), best of coded and all-zero
+    typedef TX<HALF?64:W,HALF?64:H> X; const int KW=X::KW,KH=X::KH,nbx=64/W,nb=nbx*(64/H),TT=X::T; int t=threadIdx.x,T=blockDim.x; const Rates*R=P.rates; float q1=P.qac,iq1=1/q1,iq0=1/P.qdc;
     for(int i=t;i<NK*nb;i+=T) M.gB[i]=0; if(t<nb) M.acE[t]=0; SYNC;
-    sbDct<W,H>(buf,t,T);
+    if(HALF) halfDct(buf,t,T); else sbDct<W,H>(buf,t,T);
     int cx=(t&7)*8,cy=(t>>3)*2,cb_=(cy/H)*nbx+cx/W,me=0; // cell column, first row, block
     for(int h=0;h<16;h++){ int x=cx+(h&7),y=cy+(h>>3),k=y*64+x,u=x%W,v=y%H; int L=0; if(u<KW&&v<KH){ float a=fabsf(s2f(buf[y*BP+x])*IS)*((u|v)?iq1:iq0); L=min((int)(a+0.5f),127); if(L) me=max(me,1+iscanR<KW,KH>(v,u)); } M.lv[k]=(u8)L; }
     if(me) atomicMax(&M.acE[cb_],me);
@@ -589,7 +605,7 @@ template<int W,int H,class RM_,class BT> DI void rdSB(const FP&P,BT*buf,RM_&M){ 
         SYNC; M.part[0][t]=J; M.part[1][t]=Z; } // the level map is no longer needed
     SYNC;
     for(int i=t;i<2*nb;i+=T){ int w=i/nb,b=i%nb,bx=(b%nbx)*(W/8),by=(b/nbx)*(H/2); float a=0; for(int y=0;y<H/2;y++) for(int x=0;x<W/8;x++) a+=M.part[w][(by+y)*8+bx+x]; (w?M.acZ:M.acJ)[b]=a; }
-    SYNC;
+    SYNC; if(HALF){ if(t<nb){ int e=0; for(int i=0;i<8;i++) e+=ss[t*8+i]; M.acJ[t]+=max((float)e-M.acZ[t],0.f); M.acZ[t]=(float)e; } SYNC; } /* what the half-size transform cannot see stays as distortion */
     for(int i=t;i<nb;i+=T){ int e1=M.acE[i]; float J=M.acZ[i]+P.lam*R->skip[TT][1]; const float Jz0=J; if(e1){ float sk=P.lam*R->skip[TT][0]; J=min(J,M.acJ[i]+sk+P.lam*eobBits(R,X::ms,0,e1));
             if(P.trunc){ float a=M.acZ[i]+sk; int kk=e1<3?e1:33-__clz(e1-1); for(int k=0;k<kk;k++){ a-=M.gB[i*NK+k]*(1.f/GS); J=min(J,a+P.lam*R->eob[X::ms][0][k]); } } } M.Jr[i]=J; M.zr[i]=J>=Jz0; }
     SYNC;
@@ -637,13 +653,13 @@ extern "C" __global__ void k_warp(FP P,int ch){ // the whole reference seen thro
 }
 template<int N,int IO,int X=0> DI void decide(const FP&P){ /* X: with global motion and ranking by estimated cost; also separate kernels */ /* IO: intra modes on this frame, 0 none, 1 the three non-directional ones, 2 all. Separate kernels, because unused code crowds the instruction cache */ const int SC=Fxs<N>::v,BP=CT<N>::BP; typedef typename CT<N>::t BT;
     const int s=LG<N>::v-3,nb=64/N; int t=threadIdx.x,T=blockDim.x,sb=blockIdx.x; int SX=(sb%P.sbW)*64,SYy=(sb/P.sbW)*64;
-    __shared__ BT buf[64*BP]; __shared__ union{ RdMem<nb*nb,2*LG<(N<32?N:32)>::v+1> rd; struct{ int sad[22][nb*nb]; u8 er[nb][68+N],ec[nb][68+N]; } s; } scr; auto&RM=scr.rd; auto&sad=scr.s.sad; auto&er=scr.s.er; auto&ec=scr.s.ec; // er/ec: the source row above each block row and the column left of each block column, starting one pixel early
-    /* 8x8 must stay within 24 KB in total so two groups fit per multiprocessor */ __shared__ u8 dcs[nb*nb]; __shared__ float bc[nb*nb]; __shared__ int bd[nb*nb];
+    __shared__ BT buf[64*BP]; __shared__ union{ RdMem<nb*nb,2*LG<(N<32?N:32)>::v+1> rd; struct{ RdMem<N==64?4:1,11> m; int ss[32]; } h; struct{ int sad[22][nb*nb]; u8 er[nb][68+N],ec[nb][68+N]; } s; } scr; auto&RM=scr.rd; auto&sad=scr.s.sad; auto&er=scr.s.er; auto&ec=scr.s.ec; // er/ec: the source row above each block row and the column left of each block column, starting one pixel early
+    /* 8x8 must stay within 24 KB in total so two groups fit per multiprocessor */ __shared__ u8 dcs[nb*nb]; __shared__ float bc[nb*nb]; __shared__ int bd[nb*nb]; __shared__ float ic[IO?nb*nb:1]; __shared__ int ib[IO?nb*nb:1];
     const u8*S=P.src8+(size_t)SYy*P.WA+SX; const Rates*R=P.rates;
     int ninter=IO==2&&P.intraOnly?0:P.nref==2?3:1,nc1=ninter+(IO==2?13:IO?3:0),nc=nc1+(IO==2?6:0); 
     auto edges=[&]{ const int M1=65+N; for(int k=t;k<2*nb*M1;k+=T){ const int g=k/M1,v=k%M1-1; if(g<nb){ const int y=g*N-1,x=min(v,P.WA-1-SX); er[g][v+1]=SYy+y<0||SX+x<0?0:S[(ptrdiff_t)y*P.WA+x]; } else { const int x=(g-nb)*N-1,y=min(v,P.HA-1-SYy); ec[g-nb][v+1]=SX+x<0||SYy+y<0?0:S[(ptrdiff_t)y*P.WA+x]; } } };
     const bool ED=true; const bool anyI=IO!=0; if(ED&&anyI){ edges(); SYNC; }
-    for(int i=t;i<nb*nb;i+=T){ bc[i]=1e30f; bd[i]=0; if(!anyI) continue; int bx=i%nb,by=i/nb,sum=0,n=0; if(SYy+by){ for(int k=0;k<N;k++) sum+=ED?er[by][bx*N+k+1]:S[(ptrdiff_t)(by*N-1)*P.WA+bx*N+k]; n+=N; } if(SX+bx){ for(int k=0;k<N;k++) sum+=ED?ec[bx][by*N+k+1]:S[(ptrdiff_t)(by*N+k)*P.WA+bx*N-1]; n+=N; } dcs[i]=n?(sum+n/2)/n:128; }
+    for(int i=t;i<nb*nb;i+=T){ bc[i]=1e30f; bd[i]=0; if(IO&&P.iw==1){ ic[IO?i:0]=1e30f; ib[IO?i:0]=REF_INTRA; } if(!IO&&P.iw==2){ const int g=P.fofs[s]+(((SYy>>3)+((i/nb)<<s))>>s)*(P.WA/8>>s)+(((SX>>3)+((i%nb)<<s))>>s); bc[i]=P.ic[g]; bd[i]=P.ib[g]; } if(!anyI) continue; int bx=i%nb,by=i/nb,sum=0,n=0; if(SYy+by){ for(int k=0;k<N;k++) sum+=ED?er[by][bx*N+k+1]:S[(ptrdiff_t)(by*N-1)*P.WA+bx*N+k]; n+=N; } if(SX+bx){ for(int k=0;k<N;k++) sum+=ED?ec[bx][by*N+k+1]:S[(ptrdiff_t)(by*N+k)*P.WA+bx*N-1]; n+=N; } dcs[i]=n?(sum+n/2)/n:128; }
     SYNC;
     const bool GM=X&&P.gm&&(P.gmz||P.gm[0].on||P.gm[1].on); __shared__ u8 gf_[X?3:1][X?nb*nb:1]; auto gf=[&](int c,int i)->int{ return X?gf_[X?c:0][X?i:0]:0; }; /* gf: this reference choice uses the global model instead of its vector */ if(X&&t<nb*nb) for(int c=0;c<3;c++) gf_[X?c:0][X?t:0]=0; const bool ES=X&&IO!=2&&P.est; const float iq=0.125f/P.qac,lq=P.lam/(P.qac*P.qac); __shared__ u8 am[nb*nb]; __shared__ u8 sel[4][nb*nb]; const int M=min(min(P.rounds,nc),4);
     for(int i=t;i<22*nb*nb;i+=T) sad[i/(nb*nb)][i%(nb*nb)]=0;
@@ -683,7 +699,7 @@ template<int N,int IO,int X=0> DI void decide(const FP&P){ /* X: with global mot
             for(int i=0;i<8;i++) ((short*)buf)[k*8+i]=(short)o[i]; }
         SYNC; if(!ES) satdCols((short*)buf,1,t,T,[&](int m,int cl,int v){ int x=(cl&7)*8,y=(cl>>3)*8; atomicAdd(&sad[c][(y/N)*nb+x/N],v); }); else if(IO!=2) estCols((short*)buf,t,T,iq,lq,[&](int cl,int j,int z){ int b=(cl>>3)*8/N*nb+(cl&7)*8/N; atomicAdd(&sad[c][b],j); atomicAdd(&sad[11+c][b],z); });
         SYNC; } };
-    for(int k=t;k<64*ninter;k+=T){ const int c=k>>6,x=(k&7)*8,y=(k>>3&7)*8,f=fidx(P,s,(SX+(x/N)*N)>>3,(SYy+(y/N)*N)>>3); u32 a[16],p[16]; cellSrc(P,SX+x,SYy+y,a); cellRef(P,c==1,P.mvA[c==1][f],SX+x,SYy+y,p); if(c==2){ u32 q[16]; cellRef(P,1,P.mvA[1][f],SX+x,SYy+y,q); avg8(p,q); } const int b=(y/N)*nb+x/N; atomicAdd(&sad[c][b],satdCell(a,p)); if(ES) atomicAdd(&sad[11+c][b],sseCell(a,p)); }
+    for(int k=t;k<64*ninter;k+=T){ const int c=k>>6,x=(k&7)*8,y=(k>>3&7)*8,f=fidx(P,s,(SX+(x/N)*N)>>3,(SYy+(y/N)*N)>>3); u32 a[16],p[16]; cellSrc(P,SX+x,SYy+y,a); cellRef(P,c==1,P.mvA[c==1][f],SX+x,SYy+y,p); if(c==2){ u32 q[16]; cellRef(P,1,P.mvA[1][f],SX+x,SYy+y,q); avg8(p,q); } const int b=(y/N)*nb+x/N,z=satdCell(a,p); atomicAdd(&sad[c][b],z); if(P.ce&&c<2) P.ce[(size_t)(2*s+c)*(P.WA/8*(P.HA/8))+(SYy+y>>3)*(P.WA/8)+(SX+x>>3)]=(unsigned short)z; if(ES) atomicAdd(&sad[11+c][b],sseCell(a,p)); }
     if(GM){ __shared__ int sg[6][nb*nb]; for(int i=t;i<6*nb*nb;i+=T) sg[i/(nb*nb)][i%(nb*nb)]=0; SYNC;
         for(int k=t;k<64*ninter;k+=T){ const int c=k>>6,x=(k&7)*8,y=(k>>3&7)*8; u32 a[16],p[16]; cellSrc(P,SX+x,SYy+y,a); const size_t o=(size_t)(SYy+y)*P.WA+SX+x; auto cell=[&](int r,u32*q){ const u32*w=(const u32*)(P.w8[r]+o);
                 #pragma unroll
@@ -695,22 +711,34 @@ template<int N,int IO,int X=0> DI void decide(const FP&P){ /* X: with global mot
             if(ph){ for(int i=t;i<nb*nb;i+=T){ int bk=1<<30,bm=1; for(int c=ninter;c<nc1;c++){ int m=IM[c-ninter]; if(m&&m<9&&sad[c][i]<bk){ bk=sad[c][i]; bm=m; } } am[i]=(u8)bm; } SYNC; }
             satd(ph?nc1:ninter,ph?nc:nc1); } }
     SYNC;
+    __shared__ int more[4]; if(t<4) more[t]=P.rdx<=0; SYNC;
     for(int i=t;i<nb*nb;i+=T){ int k[6],w[6]; for(int a=0;a<6;a++){ k[a]=1<<30; w[a]=0; } for(int c=0;c<nc;c++){ int v=!ES?sad[c][i]+(int)(P.lamSad*mbits(c,i)):(int)min((float)(1<<29),fminf(P.lamSad*P.clam*sad[c][i]+P.lam*5.f,(float)sad[11+c][i])+P.lam*mbits(c,i)); int id=c; bool ins=false;
         #pragma unroll
-        for(int a=0;a<6;a++) if(ins||v<k[a]){ ins=true; const int x=k[a],y=w[a]; k[a]=v; w[a]=id; v=x; id=y; } } for(int a=0;a<4;a++) sel[a][i]=(u8)w[a]; }
+        for(int a=0;a<6;a++) if(ins||v<k[a]){ ins=true; const int x=k[a],y=w[a]; k[a]=v; w[a]=id; v=x; id=y; } } for(int a=0;a<4;a++){ sel[a][i]=(u8)w[a]; if(P.rdx>0&&(float)k[a]<P.rdx*k[0]) more[a]=1; } }
     SYNC;
-    _Pragma("unroll 1") for(int rd=0;rd<M;rd++){ if(ED&&rd&&anyI){ edges(); SYNC; } // the cost tables have overwritten them
+    if(N==64&&IO==0){ /* intra residuals have too much fine detail for the shortcut */ if(t<32) scr.h.ss[t]=0; SYNC;
+        _Pragma("unroll 1") for(int k=t;k<1024;k+=T){ const int rd=k>>8,sg=(k>>3&31)*16+(k&7); float a[4]={0,0,0,0}; int e=0; if(rd<M) _Pragma("unroll 1") for(int h=0;h<2;h++){ int o[8]; seg(sel[rd][0],sg+h*8,o);
+                #pragma unroll
+                for(int i=0;i<8;i++){ a[i>>1]+=(float)o[i]; e+=o[i]*o[i]; } }
+            BT*p=buf+((rd>>1)*32+(k>>3&31))*BP+(rd&1)*32+(k&7)*4;
+            #pragma unroll
+            for(int i=0;i<4;i++) p[i]=(BT)a[i]; if(e) atomicAdd(&scr.h.ss[rd*8+(t&7)],e); }
+        SYNC; rdSB<32,32,1>(P,buf,scr.h.m,scr.h.ss);
+        if(!t) for(int rd=0;rd<M;rd++){ const int c=sel[rd][0]; const bool isI=c>=ninter; int dl=0,mode=isI?imode(c,0,dl):gf(c,0); const float J=scr.h.m.Jr[rd]+P.lam*mbits(c,0); if(IO&&P.iw==1&&isI&&J<ic[0]){ ic[0]=J; ib[0]=REF_INTRA|(mode<<4)|((dl+3)<<8)|(scr.h.m.zr[rd]<<12); } if(J<bc[0]){ bc[0]=J; bd[0]=(isI?REF_INTRA:c)|(mode<<4)|((dl+3)<<8)|(scr.h.m.zr[rd]<<12); } }
+        SYNC; }
+    else _Pragma("unroll 1") for(int rd=0;rd<M;rd++){ if(rd&&!more[rd]) break; if(ED&&rd&&anyI){ edges(); SYNC; } // the cost tables have overwritten them
         for(int k=t;k<512;k+=T){ int b=((k>>3)/N)*nb+(k&7)*8/N,o[8]; seg(sel[rd][b],k,o);
             #pragma unroll
             for(int i=0;i<8;i++) buf[(k>>3)*BP+(k&7)*8+i]=(BT)(o[i]*SC); }
         SYNC; rdSB<N,N>(P,buf,RM);
         for(int i=t;i<nb*nb;i+=T){ int c=sel[rd][i]; bool isI=c>=ninter; int dl=0,mode=isI?imode(c,i,dl):gf(c,i); float J=RM.Jr[i]+P.lam*mbits(c,i);
+            if(IO&&P.iw==1&&isI&&J<ic[IO?i:0]){ ic[IO?i:0]=J; ib[IO?i:0]=REF_INTRA|(mode<<4)|((dl+3)<<8)|(RM.zr[i]<<12); }
             if(J<bc[i]){ bc[i]=J; bd[i]=(isI?REF_INTRA:c)|(mode<<4)|((dl+3)<<8)|(RM.zr[i]<<12); } }
         SYNC;
     }
     for(int i=t;i<nb*nb;i+=T){ int X=(SX>>3)+((i%nb)<<s),Y=(SYy>>3)+((i/nb)<<s),g=(Y>>s)*(P.WA/8>>s)+(X>>s),f=fidx(P,s,X,Y); Blk B; B.ref=bd[i]&3; B.ymode=(bd[i]>>4)&15; B.ang=((bd[i]>>8)&15)-3; B.uvmode=0; B.txt=0; B.cflU=B.cflV=0; B.skip=bd[i]>>12; B.sw=B.sh=s; B.eob[0]=B.eob[1]=B.eob[2]=0; B.mv0=B.mv1=mk(0,0);
         if(!P.intraOnly){ B.mv0=P.mvA[0][f]; if(P.nref==2) B.mv1=P.mvA[1][f]; if(B.ref!=REF_INTRA&&B.ymode){ B.mv0=gmv(P.gm[0],X*8,Y*8,N,N); B.mv1=gmv(P.gm[1],X*8,Y*8,N,N); } }
-        P.cost[s][g]=bc[i]; P.dec[s][g]=B; }
+        P.cost[s][g]=bc[i]; P.dec[s][g]=B; if(P.iw==1){ P.ic[P.fofs[s]+g]=IO?ic[IO?i:0]:1e30f; P.ib[P.fofs[s]+g]=IO?ib[IO?i:0]:REF_INTRA; } }
 }
 extern "C" __global__ void k_dec8(FP P){if(P.act&&!P.act[blockIdx.x]) return; sbq(P,blockIdx.x);decide<8,2>(P);}
 extern "C" __global__ void k_dec8x(FP P){if(P.act&&!P.act[blockIdx.x]) return; sbq(P,blockIdx.x);decide<8,2,1>(P);}
@@ -747,16 +775,19 @@ template<int W,int H> DI void decideR(const FP&P,int shp){ const int SC=Fxs<(W>H
     SYNC;
     auto mvb=[&](int r,int i,MV v)->float{ int X=(SX+(i%nbx)*W)>>3,Y=(SYy+(i/nbx)*H)>>3,gw=P.WA/8>>S0,x=X>>S0,y=Y>>S0; MV*F=P.mvA[r]+P.fofs[S0]+y*gw+x; MV l=x?F[-1]:mk(0,0),u=y?F[-gw]:l; if(!x) l=u; if((v.x==l.x&&v.y==l.y)||(v.x==u.x&&v.y==u.y)||(v.x==F[0].x&&v.y==F[0].y&&((W>H?Y:X)&hc))) return P.ma; return P.mb+P.mc*min(mvlen((v.x-l.x)>>1)+mvlen((v.y-l.y)>>1),mvlen((v.x-u.x)>>1)+mvlen((v.y-u.y)>>1)); };
     auto seg=[&](int c,int sg,int*o){ int y=sg>>3,x=(sg&7)*8,b=(y/H)*nbx+x/W; const u8*s0=S+(size_t)y*P.WA+x; u32 a0=((const u32*)s0)[0],a1=((const u32*)s0)[1],p0,p1;
-        auto rd=[&](int k,u32&u,u32&v){ trow(P,tpos(P,k/3,cm[k][b],SX+x,SYy+y),0,u,v); };
+        auto rd=[&](int k,u32&u,u32&v){ trow(P,tpos(P,k/3,cm[k][b],SX+x,SYy+y),0,u,v); }; if(c>=7) c=(c-7)*3+2-((W>H?x/H:y/W)&1); /* 7, 8: each half with the vector of the other one */
         if(c<6) rd(c,p0,p1); else { u32 q0,q1; rd(b0[0][b],p0,p1); rd(b0[1][b],q0,q1); p0=(p0|q0)-(((p0^q0)>>1)&0x7f7f7f7f); p1=(p1|q1)-(((p1^q1)>>1)&0x7f7f7f7f); }
         #pragma unroll
         for(int i=0;i<4;i++){ o[i]=(int)((a0>>(8*i))&255)-(int)((p0>>(8*i))&255); o[i+4]=(int)((a1>>(8*i))&255)-(int)((p1>>(8*i))&255); } };
     auto satd=[&](int from,int to){ _Pragma("unroll 1") for(int c=from;c<to;c++){ for(int k=t;k<512;k+=T){ int o[8]; seg(c,k,o); had8(o); // row by row: measured faster here than whole cells in registers
             #pragma unroll
             for(int i=0;i<8;i++) ((short*)buf)[k*8+i]=(short)o[i]; }
-        SYNC; satdCols((short*)buf,1,t,T,[&](int m,int cl,int v){ int x=(cl&7)*8,y=(cl>>3)*8; atomicAdd(&sad[c][(y/H)*nbx+x/W],v); });
+        SYNC; satdCols((short*)buf,1,t,T,[&](int m,int cl,int v){ int x=(cl&7)*8,y=(cl>>3)*8; atomicAdd(&sad[c<7?c:(c-7)*3+2-((W>H?x/H:y/W)&1)][(y/H)*nbx+x/W],v); });
         SYNC; } };
-    _Pragma("unroll 1") for(int ph=0;ph<P.nref;ph++){ satd(ph?6:0,ph?7:3*P.nref); if(ph) break; // one copy of the scoring code for single and averaged prediction
+    for(int k=t;k<64*P.nref;k+=T){ // known from the squares: their vector everywhere, the vector of each small square on itself
+        const int r=k>>6,cx=k&7,cy=k>>3&7,b=(cy*8/H)*nbx+cx*8/W,h=(W>H?cx*8/H:cy*8/W)&1,n=P.WA/8*(P.HA/8),g=((SYy>>3)+cy)*(P.WA/8)+(SX>>3)+cx; const MV p=cm[r*3][b],v=cm[r*3+1+h][b]; const int z=P.ce[(size_t)(2*S0+r)*n+g];
+        atomicAdd(&sad[r*3][b],z); atomicAdd(&sad[r*3+1+h][b],v.x==p.x&&v.y==p.y?z:(int)P.ce[(size_t)(2*(S0-1)+r)*n+g]); }
+    _Pragma("unroll 1") for(int ph=0;ph<P.nref;ph++){ satd(ph?6:7,ph?7:7+P.nref); if(ph) break; // one copy of the scoring code for single and averaged prediction
     for(int i=t;i<nb;i+=T) for(int r=0;r<P.nref;r++){ int bk=1<<30,bi=0; for(int k=0;k<3;k++){ int v=sad[r*3+k][i]+(int)(P.lamSad*mvb(r,i,cm[r*3+k][i])); if(v<bk){ bk=v; bi=k; } } b0[r][i]=(u8)(r*3+bi); }
     SYNC; }
     auto mb=[&](int c,int i)->float{ return c<6?1.5f+mvb(c/3,i,cm[c][i]):1.f+mvb(0,i,cm[b0[0][i]][i])+mvb(1,i,cm[b0[1][i]][i]); };
@@ -780,7 +811,7 @@ extern "C" __global__ void k_decr4(FP P){if(P.act&&!P.act[blockIdx.x]) return; s
 extern "C" __global__ void k_decr5(FP P){if(P.act&&!P.act[blockIdx.x]) return; sbq(P,blockIdx.x);decideR<32,64>(P,5);}
 // ---------- intra prediction in rectangles, after decideR: replaces its result where it is cheaper. Modes ranked by transformed differences, the best two priced ----------
 template<int W,int H> DI void decideRI(const FP&P,int shp){ const int SC=Fxs<(W>H?W:H)>::v,BP=CT<(W>H?W:H)>::BP; typedef typename CT<(W>H?W:H)>::t BT; const int nbx=64/W,nby=64/H,nb=nbx*nby,sm=LG<(W<H?W:H)>::v-3,sq=sm+1; const int t=threadIdx.x,T=blockDim.x,sb=blockIdx.x,SX=(sb%P.sbW)*64,SYy=(sb/P.sbW)*64; const u8*S=P.src8+(size_t)SYy*P.WA+SX; const Rates*R=P.rates;
-    __shared__ int any[1]; if(!P.intraOnly){ if(!t) any[0]=0; SYNC; if(t<64){ const int x=(SX>>3)+(t&7),y=(SYy>>3)+(t>>3),gw=P.WA/8; if(P.dec[sm][(y>>sm)*(gw>>sm)+(x>>sm)].ref==REF_INTRA||P.dec[sq][(y>>sq)*(gw>>sq)+(x>>sq)].ref==REF_INTRA) any[0]=1; } SYNC; if(!any[0]) return; } // no square of the two sizes around it is intra
+    const bool BIG=W==64||H==64; __shared__ int any[1]; if(!P.intraOnly){ if(!t) any[0]=0; SYNC; if(t<64){ const int x=(SX>>3)+(t&7),y=(SYy>>3)+(t>>3),gw=P.WA/8; if(P.dec[sm][(y>>sm)*(gw>>sm)+(x>>sm)].ref==REF_INTRA||P.dec[sq][(y>>sq)*(gw>>sq)+(x>>sq)].ref==REF_INTRA){ if(!BIG) any[0]=1; else if(!((x|y)&3)){ int m=0x1201; for(int k=2;k<4;k++){ const Blk&b=P.dec[k][(y>>k)*(gw>>k)+(x>>k)]; if(b.ref==REF_INTRA) m|=1<<b.ymode; } atomicOr(&any[0],m); } } } SYNC; if(!any[0]) return; } const int ms=BIG&&!P.intraOnly?any[0]:0x1fff; const bool dirs=ms&0x1fe; /* the large shapes try the plain modes and what the squares here have chosen */ // no square of the two sizes around it is intra
     __shared__ BT buf[64*BP]; __shared__ union{ RdMem<nb,LG<(W<32?W:32)>::v+LG<(H<32?H:32)>::v+1> rd; int sad[19][nb]; } u; __shared__ u8 er[nby][66+W],ec[nbx][66+H],dcs[nb],am[nb],sel[2][nb]; __shared__ float bc[nb]; __shared__ unsigned short bd[nb];
     for(int k=t;k<nby*(65+W);k+=T){ const int g=k/(65+W),v=k%(65+W)-1,y=g*H-1,x=min(v,P.WA-1-SX); er[g][v+1]=SYy+y<0||SX+x<0?0:S[(ptrdiff_t)y*P.WA+x]; } // the source row above each block row and the column left of each block column, starting one pixel early
     for(int k=t;k<nbx*(65+H);k+=T){ const int g=k/(65+H),v=k%(65+H)-1,x=g*W-1,y=min(v,P.HA-1-SYy); ec[g][v+1]=SX+x<0||SYy+y<0?0:S[(ptrdiff_t)y*P.WA+x]; }
@@ -797,8 +828,8 @@ template<int W,int H> DI void decideRI(const FP&P,int shp){ const int SC=Fxs<(W>
             else v=ipredR(md,W,H,x+i-ux,y-uy,ab,lf,abN,lfN,tl,dc);
             o[i]=(int)s0[i]-v; } };
     auto mbits=[&](int c,int b)->float{ int dl; const int md=imode(c,b,dl); return R->ymode[sm][md]+R->uvdc[sm][md]+(md&&md<9?R->angle[md-1][dl+3]:0.f)+(P.intraOnly?0.f:R->intra+P.mi); };
-    _Pragma("unroll 1") for(int c=0;c<19;c++){
-        if(c==13){ for(int i=t;i<nb;i+=T){ int bk=1<<30,bm=1; for(int k=0;k<13;k++){ const int m=IM[k]; if(m&&m<9&&u.sad[k][i]<bk){ bk=u.sad[k][i]; bm=m; } } am[i]=(u8)bm; } SYNC; }
+    _Pragma("unroll 1") for(int c=0;c<19;c++){ if(c<13?!(ms>>IM[c]&1):!dirs){ if(t<nb) u.sad[c][t]=1<<28; if(c!=13) continue; }
+        if(c==13){ for(int i=t;i<nb;i+=T){ int bk=1<<30,bm=1; for(int k=0;k<13;k++){ const int m=IM[k]; if(m&&m<9&&u.sad[k][i]<bk){ bk=u.sad[k][i]; bm=m; } } am[i]=(u8)bm; } SYNC; if(!dirs) continue; }
         for(int k=t;k<512;k+=T){ int o[8]; seg(c,k,o); had8(o);
             #pragma unroll
             for(int i=0;i<8;i++) ((short*)buf)[k*8+i]=(short)o[i]; }
@@ -818,6 +849,8 @@ extern "C" __global__ void k_decri0(FP P){if(P.act&&!P.act[blockIdx.x]) return; 
 extern "C" __global__ void k_decri1(FP P){if(P.act&&!P.act[blockIdx.x]) return; sbq(P,blockIdx.x);decideRI<8,16>(P,1);}
 extern "C" __global__ void k_decri2(FP P){if(P.act&&!P.act[blockIdx.x]) return; sbq(P,blockIdx.x);decideRI<32,16>(P,2);}
 extern "C" __global__ void k_decri3(FP P){if(P.act&&!P.act[blockIdx.x]) return; sbq(P,blockIdx.x);decideRI<16,32>(P,3);}
+extern "C" __global__ void k_decri4(FP P){if(P.act&&!P.act[blockIdx.x]) return; sbq(P,blockIdx.x);decideRI<64,32>(P,4);}
+extern "C" __global__ void k_decri5(FP P){if(P.act&&!P.act[blockIdx.x]) return; sbq(P,blockIdx.x);decideRI<32,64>(P,5);}
 
 // After 64x64 alone: a superblock whose 64x64 prediction leaves nothing to code needs no smaller sizes at all.
 extern "C" __global__ void k_gate64(FP P){
@@ -992,7 +1025,7 @@ template<int W,int H,bool IN,bool PK> DI void recon(const FP&P,int off,void*mem)
         short*qc=P.coef+(size_t)sb*4096+z*64;
         if(PK&&typed&&P.txs) ty=Pick<W,H,(PK&&W<=16&&H<=16)>::run(P,buf,lv,sc,part,sE,intra,B.ymode); eobs[0]=codeTx<W,H,IN,false>(P,ty,sc,buf,lv,ib,sE,part,pred,qc,D,st,0,t,T,sE,true,(typed?(IN?P.rates->txI[W<H?TX<W,H>::lw:TX<W,H>::lh][B.ymode][ty]:P.rates->txP[W<H?TX<W,H>::lw:TX<W,H>::lh][ty]):0)+(IN?0.f:1.f)); if(!eobs[0]) ty=0; } while(0);
     { // both chroma planes at once: U on the first half of the threads, V on the second; every array is split the same way
-        if(intra&&W<=32){ // neighbours may start on this block's luma now; chroma needs only the chroma around it
+        if(intra&&WM<=32){ // neighbours may start on this block's luma now; chroma needs only the chroma around it
             const int w8=W/8,h8=H/8,o=P.W8*P.H8; markCells(P,X8,Y8,w8,h8,0); if(t<2*(w8+h8)+1){ int bad=0,cx=-1,cy=-1; const bool dm=(P.uvs&1)&&B.ymode&&B.ymode<9; const int a=dm?ANG[B.ymode]+3*B.ang:0;
                 if(t<h8){ if(Y8+t<P.H8) cx=X8-1,cy=Y8+t; } else if(t<h8+w8){ const int k=t-h8; if(X8+k<P.W8) cx=X8+k,cy=Y8-1; } else if(t==2*(w8+h8)){ if(P.uvs) cx=X8-1,cy=Y8-1; }
                 else if(t<h8+2*w8){ const int k=t-h8-w8; if(dm&&a<90&&X8+w8+k<P.W8&&avTR(P,X8,Y8,w8)) cx=X8+w8+k,cy=Y8-1; } else { const int k=t-h8-2*w8; if(dm&&a>180&&Y8+h8+k<P.H8&&avBL(P,X8,Y8,h8)) cx=X8-1,cy=Y8+h8+k; }
@@ -1005,7 +1038,7 @@ template<int W,int H,bool IN,bool PK> DI void recon(const FP&P,int off,void*mem)
             SYNC;
             if(!u){ int q=0,n=0; if(ha){ _Pragma("unroll 1") for(int i=0;i<CW;i++) q+=a[i]; n+=CW; } if(hl){ _Pragma("unroll 1") for(int i=0;i<CH;i++) q+=l[i]; n+=CH; } dcv[v]=n?(q+n/2)/n:128<<HS; }
             SYNC; const int dc=dcv[v]; int al=0;
-            if(W<=32){ { const PX*L=P.rec[0]+(size_t)Y*WA+X; int q=0; _Pragma("unroll 1") for(int k=t;k<cs;k+=T){ int x=(k%CW)*2,y=(k/CW)*2; int w=(L[(size_t)y*WA+x]+L[(size_t)y*WA+x+1]+L[(size_t)(y+1)*WA+x]+L[(size_t)(y+1)*WA+x+1])*2; ac[k]=(short)w; q+=w; } atomicAdd(&aS[0],q); SYNC; int av=(aS[0]+cs/2)/cs; _Pragma("unroll 1") for(int k=t;k<cs;k+=T) ac[k]-=av; SYNC; }
+            if(WM<=32){ { const PX*L=P.rec[0]+(size_t)Y*WA+X; int q=0; _Pragma("unroll 1") for(int k=t;k<cs;k+=T){ int x=(k%CW)*2,y=(k/CW)*2; int w=(L[(size_t)y*WA+x]+L[(size_t)y*WA+x+1]+L[(size_t)(y+1)*WA+x]+L[(size_t)(y+1)*WA+x+1])*2; ac[k]=(short)w; q+=w; } atomicAdd(&aS[0],q); SYNC; int av=(aS[0]+cs/2)/cs; _Pragma("unroll 1") for(int k=t;k<cs;k+=T) ac[k]-=av; SYNC; }
                 int n=0,d=0; _Pragma("unroll 1") for(int k=u;k<cs;k+=T2){ int w=ac[k]>>HS; n+=w*((int)S[(size_t)(k/CW)*st+k%CW]-dc); d+=w*w; } atomicAdd(&sC[v*2],n); atomicAdd(&sC[v*2+1],d); SYNC;
                 auto alpha=[&](int i)->int{ return sC[i*2+1]>0?iclamp((int)rintf((HS?16.f:64.f)*(float)sC[i*2]/(float)sC[i*2+1]),-16,16):0; }; alU=alpha(0); alV=alpha(1); al=v?alV:alU; }
             auto uvp=[&](int m,int k)->int{ const int x=k%CW,y=k/CW; if(m==13){ int w=al*ac[k]; return pxc(dc+(w<0?-((-w+32)>>6):(w+32)>>6)); } if(dmd&&m==B.ymode) return dirPred(dan,(CW+CH)/2,x,y,[&](int i)->int{ return i<0?tl:a[i]; },[&](int i)->int{ return i<0?tl:l[i]; }); return ipredR(m,CW,CH,x,y,a[x],l[y],a[CW-1],l[CH-1],tl,dc); };
@@ -1022,7 +1055,7 @@ template<int W,int H,bool IN,bool PK> DI void recon(const FP&P,int off,void*mem)
                                 const int p=d[0]+d[1],q=d[0]-d[1],r=d[2]+d[3],w=d[2]-d[3]; h[y*4]=p+r; h[y*4+1]=p-r; h[y*4+2]=q+w; h[y*4+3]=q-w; }
                             #pragma unroll
                             for(int x=0;x<4;x++){ const int p=h[x]+h[4+x],q=h[x]-h[4+x],r=h[8+x]+h[12+x],w=h[8+x]-h[12+x]; e+=psi(fabsf(fi(p+r))*0.25f*iq,lq)+psi(fabsf(fi(p-r))*0.25f*iq,lq)+psi(fabsf(fi(q+w))*0.25f*iq,lq)+psi(fabsf(fi(q-w))*0.25f*iq,lq); } }
-                        atomicAdd(&Q.uc[0],(int)min(e*64.f,1e6f)); SYNC; const float j=Q.uc[0]*(1.f/64)+lq*(R->uv[W<=32][B.ymode][m]+(m==13?2.5f+(alU?3.f:0.f)+(alV?3.f:0.f):m&&m<9?R->angle[m-1][m==B.ymode?B.ang+3:3]:0.f)); if(j<bj){ bj=j; uvm=m; } SYNC; } } 
+                        atomicAdd(&Q.uc[0],(int)min(e*64.f,1e6f)); SYNC; const float j=Q.uc[0]*(1.f/64)+lq*(R->uv[WM<=32][B.ymode][m]+(m==13?2.5f+(alU?3.f:0.f)+(alV?3.f:0.f):m&&m<9?R->angle[m-1][m==B.ymode?B.ang+3:3]:0.f)); if(j<bj){ bj=j; uvm=m; } SYNC; } } 
                 if(uvm!=13) alU=alV=al=0; }
             const int fm=uvm==13&&!al?0:uvm; _Pragma("unroll 1") for(int k=u;k<cs;k+=T2) cp[k]=(short)uvp(fm,k); }
         auto prd=[&](int k)->int{ return IN?(int)cp[k]:(int)D[(size_t)(k/CW)*st+k%CW]; }; bool on=true; if(t<4) sE[t]=0; SYNC;
@@ -1030,7 +1063,7 @@ template<int W,int H,bool IN,bool PK> DI void recon(const FP&P,int off,void*mem)
             auto need=[&](int i)->bool{ float z=sE[i*2],dc=sE[i*2+1]; return !(z<1.5f*P.qac*P.qac&&dc*dc<0.2f*P.qdc*P.qdc*cs); }; const bool nu=need(0),nv=need(1); on=v?nv:nu; SYNC; if(t<4) sE[t]=0; SYNC; if(!nu&&!nv){ eobs[1]=eobs[2]=0; goto done; } }
         if(on){ _Pragma("unroll 1") for(int k=u;k<cs;k+=T2) cb[k/CW*(CW+1)+k%CW]=(float)((int)S[(size_t)(k/CW)*st+k%CW]-prd(k)); }
         SYNC;
-        codeTx<CW,CH,IN,true>(P,intra?(W<=32?UVT(uvm):0):ty,(W>=64?buf+2*(CW+1)*CH:sc)+v*cs,cb,lv+v*lvn,ib+v*cs,sE+v*2,part+pb,cp,P.coef+(v?nsb*5120:nsb*4096)+(size_t)sb*1024+z*16,D,st,1,u,T2,sE+(1-v)*2,on); eobs[1]=sE[0]; eobs[2]=sE[2]; SYNC; }
+        codeTx<CW,CH,IN,true>(P,intra?(WM<=32?UVT(uvm):0):ty,(W>=64?buf+2*(CW+1)*CH:sc)+v*cs,cb,lv+v*lvn,ib+v*cs,sE+v*2,part+pb,cp,P.coef+(v?nsb*5120:nsb*4096)+(size_t)sb*1024+z*16,D,st,1,u,T2,sE+(1-v)*2,on); eobs[1]=sE[0]; eobs[2]=sE[2]; SYNC; }
     done:;
     int skip=!(eobs[0]|eobs[1]|eobs[2]); 
     _Pragma("unroll 1") for(int k=t;k<W*H/64;k+=T){ int x=X8+k%(W/8),y=Y8+k/(W/8); if(x<P.W8&&y<P.H8){ Blk*o=&P.blk[y*P.W8+x]; o->eob[0]=eobs[0]; o->eob[1]=eobs[1]; o->eob[2]=eobs[2]; o->skip=skip; o->txt=ty; o->uvmode=uvm; o->cflU=alU; o->cflV=alV; } }
@@ -1256,10 +1289,13 @@ extern "C" __global__ void k_lk(FP P,const Blk*in,Blk*out,int mx,int fl,int*cb){
     SYNC; if(t<64&&org[t]!=255&&mvd[org[t]]){ const MR b=mrOf(cd[0][org[t]]); Blk&O=out[(SYy+(t>>3))*P.W8+SX+(t&7)]; O.mv0=b.mv0; O.mv1=b.mv1; }
 }
 // Second look: the settled motion goes back into the vector fields of all block sizes. md: 1 sizes below the one chosen, 2 above (the motion of most of the area), 4 the same size.
-extern "C" __global__ void k_back(FP P,int md){ const int sb=blockIdx.x,t=threadIdx.x,SX=(sb%P.sbW)*8,SYy=(sb/P.sbW)*8; if(t>63) return; const int x=SX+(t&7),y=SYy+(t>>3); if(x>=P.W8||y>=P.H8) return;
-    _Pragma("unroll 1") for(int s=0;s<4;s++){ const int n=1<<s; if((x|y)&(n-1)) continue; const int f=fidx(P,s,x,y); const Blk B=P.blk[y*P.W8+x]; const int z=min((int)B.sw,(int)B.sh); if(!(md&(s<z?1:s>z?2:4))) continue;
-        _Pragma("unroll 1") for(int c=0;c<3;c++){ MR b; int bn=0; _Pragma("unroll 1") for(int i=0;i<n*n&&(s>z||!i);i++){ const int X=x+i%n,Y=y+i/n; if(X>=P.W8||Y>=P.H8) continue; const Blk e=P.blk[Y*P.W8+X]; if(e.ymode||e.ref==REF_INTRA||(c==2?e.ref!=REF_BI:e.ref!=c&&e.ref!=REF_BI)) continue; const MR a=mrOf(e); int k=0; if(s<=z) k=1; else _Pragma("unroll 1") for(int j=0;j<n*n;j++){ const int U=x+j%n,V=y+j/n; if(U<P.W8&&V<P.H8){ const Blk g=P.blk[V*P.W8+U]; if(!g.ymode&&g.ref!=REF_INTRA){ const MR h=mrOf(g); k+=sameMv(a,h); } } } if(k>bn){ bn=k; b=a; } }
-            if(!bn) continue; if(c==2){ P.mvA[0][f]=b.mv0; P.mvA[1][f]=b.mv1; } else { P.mvA[c][f]=c?b.mv1:b.mv0; } } }
+extern "C" __global__ void k_back(FP P,int md){ const int sb=blockIdx.x,t=threadIdx.x,SX=(sb%P.sbW)*8,SYy=(sb/P.sbW)*8; if(t>63) return; const int lx=t&7,ly=t>>3,x=SX+lx,y=SYy+ly; __shared__ MR m[64]; __shared__ u8 z[64],cnt[4][64]; const bool in=x<P.W8&&y<P.H8;
+    MR a; a.mv0=a.mv1=mk(0,0); a.ref=REF_INTRA; z[t]=0; if(in){ const Blk B=P.blk[y*P.W8+x]; z[t]=(u8)min((int)B.sw,(int)B.sh); if(!B.ymode&&B.ref!=REF_INTRA) a=mrOf(B); } m[t]=a; SYNC;
+    for(int s=0;s<4;s++){ int k=0; if(a.ref!=REF_INTRA){ const int n=1<<s,x0=lx&~(n-1),y0=ly&~(n-1); for(int j=0;j<n*n;j++){ const MR h=m[(y0+j/n)*8+x0+j%n]; if(h.ref!=REF_INTRA) k+=sameMv(a,h); } } cnt[s][t]=(u8)k; } // how many cells of the block share this motion
+    SYNC; if(!in) return;
+    for(int s=0;s<4;s++){ const int n=1<<s; if((lx|ly)&(n-1)) continue; const int f=fidx(P,s,x,y),zz=z[t]; if(!(md&(s<zz?1:s>zz?2:4))) continue;
+        for(int c=0;c<3;c++){ int bn=0,bi=0; for(int i=0;i<n*n&&(s>zz||!i);i++){ const int q=(ly+i/n)*8+lx+i%n,r=m[q].ref; if(r==REF_INTRA||(c==2?r!=REF_BI:r!=c&&r!=REF_BI)) continue; const int k=s<=zz?1:cnt[s][q]; if(k>bn){ bn=k; bi=q; } }
+            if(!bn) continue; const MR b=m[bi]; if(c==2){ P.mvA[0][f]=b.mv0; P.mvA[1][f]=b.mv1; } else P.mvA[c][f]=c?b.mv1:b.mv0; } }
 }
 DI u32 pk16(int a,int b){ return ((u32)a&0xffff)|(u32)b<<16; }
 DI void put8(short*o,int n,const short*b){ if(n==8) *(uint4*)o=make_uint4(pk16(b[0],b[1]),pk16(b[2],b[3]),pk16(b[4],b[5]),pk16(b[6],b[7])); else *(uint2*)o=make_uint2(pk16(b[0],b[1]),pk16(b[2],b[3])); } // one store: shared memory shares its port with the caches
@@ -1301,11 +1337,11 @@ DI void fcol(const short(*b)[8],int cy,int cx,const u32*wy,int*h){ u32 q[4][4]; 
 extern "C" __global__ void k_mc(FP P){
     int t=threadIdx.x&15,ci=threadIdx.x>>4,g=blockIdx.x*4+ci,x=g%(P.WA/8),y=g/(P.WA/8); __shared__ __align__(16) short tb[4][15][8]; short(*b)[8]=tb[ci]; if(g>=P.WA/8*(P.HA/8)) x=y=1<<20;
     int xc=min(x,P.W8-1),yc=min(y,P.H8-1); Blk B=P.blk[yc*P.W8+xc]; bool on=x<(1<<20)&&B.ref!=REF_INTRA&&x<(xc&~((1<<B.sw)-1))+(1<<B.sw)&&y<(yc&~((1<<B.sh)-1))+(1<<B.sh); bool bi=B.ref==REF_BI; int X=x*8,Y=y*8; // cells outside the frame belong to the block at its edge
-    const bool gb=on&&B.ymode;
+    const bool nl=P.norec==2&&B.skip&&P.zf; /* nobody reads this frame's pixels and the decision left the luma of this block empty: only the colour is still checked */ const bool gb=on&&B.ymode;
 #if BD==8
-    if(on&&!bi&&!gb&&t<8){ MV v=B.ref?B.mv1:B.mv0; u32 u,w; trow(P,tpos(P,B.ref,v,X,Y),t,u,w); u32*d=(u32*)(P.rec[0]+(size_t)(Y+t)*P.WA+X); d[0]=u; d[1]=w; } // quarter-pel planes already hold the exact prediction
+    if(on&&!nl&&!bi&&!gb&&t<8){ MV v=B.ref?B.mv1:B.mv0; u32 u,w; trow(P,tpos(P,B.ref,v,X,Y),t,u,w); u32*d=(u32*)(P.rec[0]+(size_t)(Y+t)*P.WA+X); d[0]=u; d[1]=w; } // quarter-pel planes already hold the exact prediction
 #endif
-    for(int pl=0;pl<3;pl++){ int n=pl?4:8,px=pl?X/2:X,py=pl?Y/2:Y,p0[4]={0,0,0,0}; const bool wp=gb&&(!pl||(B.sw&&B.sh)); bool go=on&&(pl||bi||BD>8)&&!wp; if(wp&&t<n){ const int st=pl?P.WA/2:P.WA; const size_t z=(size_t)(py+t)*st+px,q=z+(pl?(size_t)P.WA*P.HA/4*(3+pl):0); for(int i=0;i<n;i++) P.rec[pl][z+i]=bi?pxc((P.wC[0][q+i]+P.wC[1][q+i]+16)>>5):P.wP[B.ref][q+i]; }
+    for(int pl=0;pl<3;pl++){ int n=pl?4:8,px=pl?X/2:X,py=pl?Y/2:Y,p0[4]={0,0,0,0}; const bool wp=gb&&(!pl||(B.sw&&B.sh)); bool go=on&&(pl||bi||BD>8)&&!wp&&(pl||!nl); if(wp&&t<n&&(pl||!nl)){ const int st=pl?P.WA/2:P.WA; const size_t z=(size_t)(py+t)*st+px,q=z+(pl?(size_t)P.WA*P.HA/4*(3+pl):0); for(int i=0;i<n;i++) P.rec[pl][z+i]=bi?pxc((P.wC[0][q+i]+P.wC[1][q+i]+16)>>5):P.wP[B.ref][q+i]; }
         for(int r=0;r<2;r++){ bool me=go&&(bi||r==B.ref); MV v=r?B.mv1:B.mv0; int rs=pl?P.SC:P.SY,fx=pl?v.x&15:(v.x&7)*2,fy=pl?v.y&15:(v.y&7)*2; const uint2 hx=pl&&!B.sw?F4P[fx]:P.shp?F8SP[fx]:F8P[fx],hy=pl&&!B.sh?F4P[fy]:P.shp?F8SP[fy]:F8P[fy]; const u32 wx[2]={hx.x,hx.y},wy[2]={hy.x,hy.y};
             if(me&&t>=tap0(wy)&&t<n+tap1(wy)) frow((pl?P.refC[r][pl-1]:P.refH[r])+(ptrdiff_t)(py+t+(pl?v.y>>4:v.y>>3)-3)*rs+px+(pl?v.x>>4:v.x>>3)-3,n,wx,b[t]);
             SYNC;
@@ -1341,6 +1377,9 @@ extern "C" __global__ void k_rec16(FP P,int o){lsq(P,o);__shared__ RecMem<16,16,
 extern "C" __global__ void k_rec32(FP P,int o){lsq(P,o);__shared__ RecMem<32,32,false> m;recon<32,32,false,false>(P,o,&m);}
 extern "C" __global__ void k_rec64(FP P,int o){lsq(P,o);__shared__ RecMem<64,64,false> m;recon<64,64,false,false>(P,o,&m);}
 extern "C" __global__ void k_rec64i(FP P,int o){lsq(P,o);__shared__ RecMem<64,64> m;recon<64,64,true,false>(P,o,&m); __threadfence(); SYNC; u32 e=P.list[o+blockIdx.x]; int x=e&0xffff,y=e>>16,t=threadIdx.x,g=y*P.W8+x; if(t<64&&P.blk[g].ref==REF_INTRA&&x+(t&7)<P.W8&&y+(t>>3)<P.H8) P.done[g+(t>>3)*P.W8+(t&7)]=P.done[P.W8*P.H8+g+(t>>3)*P.W8+(t&7)]=P.stamp; }
+// 64x32 and 32x64 from their own frame; launched on their own like 64x64, when everything they read is finished
+extern "C" __global__ void k_rec64r(FP P,int o){ lsq(P,o); const u32 e=P.list[o+blockIdx.x]; const int x=e&0xffff,y=e>>16,t=threadIdx.x,g=y*P.W8+x; const int w=1<<P.blk[g].sw,h=1<<P.blk[g].sh; __shared__ union{ char a[sizeof(RecMem<64,32>)],b[sizeof(RecMem<32,64>)]; i64 i; } m;
+    if(w>h) recon<64,32,true,false>(P,o,&m); else recon<32,64,true,false>(P,o,&m); __threadfence(); SYNC; if(t<w*h&&x+t%w<P.W8&&y+t/w<P.H8) P.done[g+t/w*P.W8+t%w]=P.done[P.W8*P.H8+g+t/w*P.W8+t%w]=P.stamp; }
 
 extern "C" __global__ void k_recr0(FP P,int o){lsq(P,o);__shared__ RecMem<16,8,false> m;recon<16,8,false,true>(P,o,&m);}
 extern "C" __global__ void k_recr1(FP P,int o){lsq(P,o);__shared__ RecMem<8,16,false> m;recon<8,16,false,true>(P,o,&m);}
