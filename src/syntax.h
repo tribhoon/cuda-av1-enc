@@ -91,7 +91,7 @@ static void obu(std::vector<uint8_t>&o,int type,const std::vector<uint8_t>&p){ o
 
 struct FrameHdr { Gm gm[2]={}; int pgm[2][6]; /* global motion: this frame's, the primary reference's */
     int W,H, key, show, showable, qidx, refresh, ref[7], primary; // primary: 0..6, 7=none
-    int lf[4]; int cdefDamp, cdefBits, cdefY[8], cdefUV[8]; int compound; int interp; int dq,skm; int grain,fullRange; /* film grain strength, 0 = none */ int lrOn,lr[3]; /* loop restoration: allowed, used per plane */ int poc,refPoc[7]; /* display order, relative to the key frame */
+    int lf[4]; int cdefDamp, cdefBits, cdefY[8], cdefUV[8]; int compound; int interp; int dq,skm; int grain,fullRange; /* film grain strength, 0 = none */ int lrOn,lr[3],lrSh=0; /* unit size 64 << lrSh */ /* loop restoration: allowed, used per plane */ int poc,refPoc[7]; /* display order, relative to the key frame */
     bool future(int i)const{ return refPoc[i]>poc; }
     bool skipMode()const{ if(key||!compound) return false; int f=-1,b=-1,f2=-1; for(int i=0;i<7;i++){ int d=refPoc[i]; if(d<poc){ if(f<0||d>refPoc[f]) f=i; } else if(d>poc){ if(b<0||d<refPoc[b]) b=i; } } if(f<0) return false;
         if(b<0){ for(int i=0;i<7;i++) if(refPoc[i]<refPoc[f]&&(f2<0||refPoc[i]>refPoc[f2])) f2=i; b=f2; if(b<0) return false; } return min(f,b)==0&&max(f,b)==4; } // the standard derives the pair; usable here when it is our two references
@@ -139,7 +139,7 @@ static void frameHdr(BitW&w,const FrameHdr&h){
     w.bit(h.dq); if(h.dq){ w.lit(2,2); w.bit(0); } // delta_q_present, res=4 index steps, no delta_lf
     w.lit(h.lf[0],6); w.lit(h.lf[1],6); if(h.lf[0]||h.lf[1]){ w.lit(h.lf[2],6); w.lit(h.lf[3],6);} w.lit(0,3); w.bit(0);
     w.lit(h.cdefDamp-3,2); w.lit(h.cdefBits,2); for(int i=0;i<1<<h.cdefBits;i++){ w.lit(h.cdefY[i],6); w.lit(h.cdefUV[i],6); }
-    if(h.lrOn){ for(int p=0;p<3;p++) w.lit(h.lr[p]?2:0,2); /*Wiener*/ if(h.lr[0]|h.lr[1]|h.lr[2]) w.bit(0); /*64x64 units*/ if(h.lr[1]|h.lr[2]) w.bit(0); }
+    if(h.lrOn){ for(int p=0;p<3;p++) w.lit(h.lr[p]?2:0,2); /*Wiener*/ if(h.lr[0]|h.lr[1]|h.lr[2]){ w.bit(h.lrSh>0); if(h.lrSh) w.bit(h.lrSh>1); } if(h.lr[1]|h.lr[2]) w.bit(0); }
     w.bit(0); // tx_mode_select
     if(!h.key) w.bit(h.compound); // reference_select
     { int n=0,f=-1,b2=-1,f3=-1; if(!h.key&&h.compound){ for(int i=0;i<7;i++){ int d=h.refPoc[i]; if(d<h.poc){ if(f<0||d>h.refPoc[f]) f=i; } else if(d>h.poc) b2=i; } if(f>=0&&b2<0) for(int i=0;i<7;i++) if(h.refPoc[i]<h.refPoc[f]) f3=i; n=f>=0&&(b2>=0||f3>=0); } if(n) w.bit(h.skm&&h.skipMode()); } // skip_mode_present, only coded when a pair exists
@@ -358,11 +358,11 @@ struct TileEnc {
         else if(hc||hr){ Cdf t[3]; int o=32768; if(hc){ for(int i:{2,3,4,6,7,9}) o-=pe(cd,i); } else { for(int i:{1,3,4,5,6,8}) o-=pe(cd,i); } t[0]=(Cdf)(32768-o); t[1]=0; t[2]=0; e.cdf(1,t,2); }
         if(split){ part(r,col,s-1); part(r,col+h,s-1); part(r+h,col,s-1); part(r+h,col+h,s-1); } else if(b.sw>b.sh){ block(r,col,s,s-1); block(r+h,col,s,s-1); } else if(b.sw<b.sh){ block(r,col,s-1,s); block(r,col+h,s-1,s); } else block(r,col,s,s);
     }
-    const LrUnit*lru=0; int lrT[3]={},lrR[3],lrC[3]; int8_t lrRef[3][2][3];
+    const LrUnit*lru=0; int lrT[3]={},lrSh=0,lrR[3],lrC[3]; int8_t lrRef[3][2][3];
     void subexp(int v,int lo,int hi,int k,int ref){ // value in [lo,hi], coded relative to ref
         int n=hi-lo+1,r=ref-lo; v-=lo; auto rec=[](int r,int v){ return v>2*r?v:v>=r?(v-r)<<1:((r-v)<<1)-1; }; int x=2*r<=n?rec(r,v):rec(n-1-r,n-1-v);
         for(int i=0,mk=0;;i++){ int b=i?k+i-1:k,a=1<<b; if(n<=mk+3*a){ int q=n-mk,w=msb(q)+1,m=(1<<w)-q,y=x-mk; if(y<m) lit(y,w-1); else { int z=y+m; lit(z>>1,w-1); lit(z&1,1); } return; } if(x>=mk+a){ lit(1,1); mk+=a; } else { lit(0,1); lit(x-mk,b); return; } } }
-    void lrUnits(int r,int col){ static const int mn[3]={-5,-23,-17},mx[3]={10,8,46},kk[3]={1,2,3}; for(int p=0;p<3;p++) if(lrT[p]){ if(p&&((r|col)&16)) continue; int j=r>>(p?5:4),i=col>>(p?5:4); if(j>=lrR[p]||i>=lrC[p]) continue;
+    void lrUnits(int r,int col){ static const int mn[3]={-5,-23,-17},mx[3]={10,8,46},kk[3]={1,2,3}; for(int p=0;p<3;p++) if(lrT[p]){ const int z=(p?5:4)+lrSh; if((r|col)&((1<<z)-1)) continue; int j=r>>z,i=col>>z; if(j>=lrR[p]||i>=lrC[p]) continue;
             const LrUnit&u=lru[(p*(miR/16+(miR%16>0)+1)+j)*sbW+i]; sym(u.on,c.wr[0],2); if(u.on) for(int d=0;d<2;d++){ const signed char*f=d?u.h:u.v; for(int q=p?1:0;q<3;q++){ subexp(f[q],mn[q],mx[q],kk[q],lrRef[p][d][q]); lrRef[p][d][q]=f[q]; } } } }
     void encode(std::vector<uint8_t>&out){
         for(int p=0;p<3;p++) for(int d=0;d<2;d++){ lrRef[p][d][0]=3; lrRef[p][d][1]=-7; lrRef[p][d][2]=15; }
